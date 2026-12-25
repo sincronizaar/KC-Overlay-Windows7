@@ -16,7 +16,7 @@
         "width": 745,
         "height": 460,
         "decorations": false,
-        "transparent": true,
+        "transparent": false,
         "alwaysOnTop": true,
         "shadow": false
       }
