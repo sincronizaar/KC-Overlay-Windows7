@@ -37,10 +37,34 @@ internal static class Tests
             Check(a.Profile.Modes[7].Level == 2 && a.Profile.Modes[7].Wins == 4, "The Bridge separate data");
             Check(a.Profile.Modes[0].Winstreak == null && a.Profile.Modes[8].Any == false, "Missing stats stay unknown");
             Check(Stats.Ratio(2,0) == null, "Zero denominator handled");
-            Check(ApiJson.Parse("{\"success\":false}").Profile == null, "Unavailable profile not called a nick");
+            Check(ApiJson.Parse("{\"success\":false}").ProfileUnavailable && ApiJson.Parse("{\"success\":false}").Profile == null, "Unavailable profile is a possible nick signal, not proof");
             Check(ApiJson.Parse("{}").Status == "Resposta inválida", "Missing success flag safe");
             Check(ApiJson.Parse("{\"success\":true,\"response\":{}}").Profile.Modes.All(m => !m.Any), "Missing stats object safe");
 
+            var colored = ApiJson.Parse("{\"success\":true,\"response\":{\"rank_tag\":{\"color\":\"#55ff55\"},\"clan\":{\"tag\":\"ABC\",\"tag_color\":\"#ffaa00\"},\"stats\":{\"bedwars\":{\"level_badge\":{\"format\":\"§a1\",\"symbol\":\"*\"}}}}}");
+            Check(colored.Profile.RankColor == "#55ff55" && colored.Profile.Clan == "ABC" &&
+                colored.Profile.Modes[0].LevelFormat == "§a1", "Rank, clan and level color metadata");
+            Check(!ApiJson.Parse("{}").ProfileUnavailable, "Malformed response never marks possible nick");
+            var budget = new RequestBudget();
+            DateTime t = new DateTime(2026, 12, 25, 12, 0, 0, DateTimeKind.Utc);
+            Check(budget.TryStart(t, 0), "First request");
+            Check(!budget.TryStart(t.AddMilliseconds(100), 1), "No rapid repeat");
+            Check(!budget.TryStart(t.AddMilliseconds(250), 4), "Four concurrent maximum");
+            for (int i = 1; i < RequestBudget.MaxPerMinute; i++)
+                Check(budget.TryStart(t.AddMilliseconds(250*i), 0), "Burst request " + (i+1));
+            Check(!budget.TryStart(t.AddSeconds(15), 0), "Rolling minute limit");
+            Check(budget.TryStart(t.AddSeconds(60), 0), "Expired local rate slot releases");
+            var headerBudget = new RequestBudget();
+            headerBudget.Observe(new ApiResult("OK") { Remaining = 2 }, t, 1);
+            Check(headerBudget.TryStart(t, 0), "Server balance permits a request");
+            Check(!headerBudget.TryStart(t.AddSeconds(1), 0), "Server balance exhausted");
+            var limited = new RequestBudget();
+            limited.Observe(new ApiResult("Limite") { RateLimited = true, Wait = TimeSpan.FromSeconds(20) }, t, 0);
+            Check(!limited.TryStart(t.AddSeconds(19), 0) && limited.TryStart(t.AddSeconds(20), 0), "Honor 429 retry delay");
+            var outOfOrder = new RequestBudget();
+            outOfOrder.Observe(new ApiResult("OK") { Remaining = 1 }, t, 0);
+            outOfOrder.Observe(new ApiResult("OK") { Remaining = 9 }, t.AddSeconds(1), 0);
+            Check(outOfOrder.ServerRemaining(t.AddSeconds(1)) == 1, "Out-of-order headers cannot restore quota");
             string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".log");
             try
             {

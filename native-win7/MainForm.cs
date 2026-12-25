@@ -1,4 +1,4 @@
-// KC Overlay Native Win7 — experimental rewrite, sincronizar, 2026-12-25.
+// KC Overlay Native Win7 — experimental rewrite, sincronizar, 2026-12-25. Alpha 2: visual nativo e fila revisados.
 // Original KC Overlay: jafkc2. GPL-3.0; see LICENSE and NOTICE.md.
 using System;
 using System.Collections.Concurrent;
@@ -7,6 +7,7 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -21,7 +22,7 @@ namespace KCNative
             public string Name;
             public DataGridViewRow Row;
             public ApiResult Result;
-            public bool Pending, Running, Manual;
+            public bool Pending, Running, Manual, InRoster;
         }
         private sealed class CacheItem
         {
@@ -33,12 +34,18 @@ namespace KCNative
         private readonly ConcurrentQueue<LogEvent> events = new ConcurrentQueue<LogEvent>();
         private readonly CancellationTokenSource stop = new CancellationTokenSource();
         private readonly MushApi api = new MushApi();
-        private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 200 };
-        private readonly DataGridView grid = new DataGridView();
-        private readonly ComboBox modes = new ComboBox();
+        private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 100 };
+        private readonly DataGridView grid = new BufferedGrid();
+        private readonly RequestBudget budget = new RequestBudget();
+        private Button modeButton;
+        private ContextMenuStrip menu, modeMenu;
+        private Font boldFont;
+        private int modeIndex;
+        private bool isPinned = true, showExtraCols;
+        private readonly Panel progress = new Panel();
+        private double progressValue;
         private readonly TextBox nick = new TextBox();
         private readonly Label logStatus = new Label(), status = new Label(), roomStatus = new Label();
-        private readonly CheckBox pin = new CheckBox();
         private readonly ToolTip tip = new ToolTip();
         private volatile string selectedPath = "";
         private string currentLog = "", lastEvent = "Nenhum";
@@ -46,134 +53,329 @@ namespace KCNative
         private string lastApi = "";
         private int activeRequests, snapshots, joins, leaves, resets, apiErrors, apiLimited, apiOk;
         private bool completeSnapshot, closing;
-        private DateTime lastStart = DateTime.MinValue, pauseUntil = DateTime.MinValue, lastPrune = DateTime.MinValue;
-        private readonly Color ink = Color.FromArgb(226, 232, 240), muted = Color.FromArgb(148, 163, 184),
-            surface = Color.FromArgb(24, 32, 43), panel = Color.FromArgb(30, 41, 55), line = Color.FromArgb(54, 67, 83),
-            accent = Color.FromArgb(83, 214, 180);
+        private DateTime lastPrune = DateTime.MinValue;
+        private readonly Color ink = Color.FromArgb(231, 233, 238), muted = Color.FromArgb(157, 162, 173),
+            surface = Color.FromArgb(23, 25, 30), panel = Color.FromArgb(35, 38, 45), line = Color.FromArgb(46, 50, 59),
+            accent = Color.FromArgb(91, 219, 165), yellow = Color.FromArgb(250, 213, 111);
         private const int RosterLimit = 200, CacheLimit = 256;
 
+        private sealed class BufferedGrid : DataGridView
+        {
+            public BufferedGrid() { DoubleBuffered = true; }
+        }
+        private sealed class DarkColors : ProfessionalColorTable
+        {
+            private readonly Color bg = Color.FromArgb(33, 35, 41), hover = Color.FromArgb(47, 53, 61), border = Color.FromArgb(57, 61, 69);
+            public override Color ToolStripDropDownBackground { get { return bg; } }
+            public override Color ImageMarginGradientBegin { get { return bg; } }
+            public override Color ImageMarginGradientMiddle { get { return bg; } }
+            public override Color ImageMarginGradientEnd { get { return bg; } }
+            public override Color MenuBorder { get { return border; } }
+            public override Color MenuItemBorder { get { return hover; } }
+            public override Color MenuItemSelected { get { return hover; } }
+            public override Color MenuItemSelectedGradientBegin { get { return hover; } }
+            public override Color MenuItemSelectedGradientEnd { get { return hover; } }
+            public override Color SeparatorDark { get { return border; } }
+            public override Color SeparatorLight { get { return border; } }
+        }
+        [DllImport("user32.dll")] private static extern bool ReleaseCapture();
+        [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+
+        private void DragWindow(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            ReleaseCapture();
+            SendMessage(Handle, 0xA1, new IntPtr(2), IntPtr.Zero); // WM_NCLBUTTONDOWN, HTCAPTION
+        }
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg != 0x84 || m.Result.ToInt32() != 1 || WindowState != FormWindowState.Normal) return;
+            long packed = m.LParam.ToInt64();
+            Point p = PointToClient(new Point(unchecked((short)(packed & 0xFFFF)), unchecked((short)((packed >> 16) & 0xFFFF))));
+            const int edge = 5;
+            bool left = p.X < edge, right = p.X >= ClientSize.Width - edge;
+            bool top = p.Y < edge, bottom = p.Y >= ClientSize.Height - edge;
+            if (left && top) m.Result = new IntPtr(13);
+            else if (right && top) m.Result = new IntPtr(14);
+            else if (left && bottom) m.Result = new IntPtr(16);
+            else if (right && bottom) m.Result = new IntPtr(17);
+            else if (left) m.Result = new IntPtr(10);
+            else if (right) m.Result = new IntPtr(11);
+            else if (top) m.Result = new IntPtr(12);
+            else if (bottom) m.Result = new IntPtr(15);
+        }
         public MainForm()
         {
-            Text = "KC Overlay • Native Win7 | 2.0 alpha";
-            Size = new Size(860, 480);
-            MinimumSize = new Size(720, 380);
+            Text = "KC Overlay | Windows 7 · 2.0 alpha 2";
+            FormBorderStyle = FormBorderStyle.None;
+            Size = new Size(748, 410);
+            MinimumSize = new Size(650, 305);
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = surface; ForeColor = ink;
+            Padding = new Padding(5); // exposed edges for native resizing
+            BackColor = line; ForeColor = ink;
             Font = new Font("Segoe UI", 9f);
+            boldFont = new Font(Font, FontStyle.Bold);
             TopMost = true;
             AutoScaleMode = AutoScaleMode.Dpi;
             BuildUi();
             ReadPreferences();
-            modes.SelectedIndex = 0;
+            SetMode(0);
             timer.Tick += (s, e) => TickUi();
             Shown += (s, e) => { timer.Start(); Task.Run((Func<Task>)ReadLogs); };
             FormClosing += (s, e) =>
             {
                 closing = true; timer.Stop(); stop.Cancel(); SavePreferences();
             };
-            FormClosed += (s, e) => { api.Dispose(); timer.Dispose(); tip.Dispose(); };
+            FormClosed += (s, e) => { api.Dispose(); timer.Dispose(); tip.Dispose(); menu.Dispose(); modeMenu.Dispose(); boldFont.Dispose(); };
         }
         private Label LabelOf(string text, Color color)
         {
-            return new Label { Text = text, ForeColor = color, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 5, 8, 3) };
+            return new Label { Text = text, ForeColor = color, BackColor = Color.Transparent,
+                AutoSize = false, AutoEllipsis = true, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0) };
         }
-        private Button ButtonOf(string text, Action action, bool primary = false)
+        private Button ButtonOf(string text, Action action, int width, bool primary = false, bool title = false)
         {
-            var button = new Button { Text = text, AutoSize = true, MinimumSize = new Size(88, 30), Height = 30, FlatStyle = FlatStyle.Flat,
-                BackColor = primary ? accent : panel, ForeColor = primary ? surface : ink, Margin = new Padding(3, 0, 3, 0), Padding = new Padding(4, 0, 4, 0) };
-            button.FlatAppearance.BorderColor = primary ? accent : line;
+            var button = new Button { Text = text, Width = width, Height = title ? 30 : 28, FlatStyle = FlatStyle.Flat,
+                UseVisualStyleBackColor = false, BackColor = primary ? accent : title ? surface : panel,
+                ForeColor = primary ? Color.FromArgb(13, 26, 22) : ink, Margin = new Padding(0, 0, 6, 0), Padding = new Padding(0),
+                Font = primary ? boldFont : Font, TabStop = true, TextAlign = ContentAlignment.MiddleCenter };
+            button.FlatAppearance.BorderSize = 0;
+            button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(129, 232, 189) : Color.FromArgb(49, 54, 64);
+            button.FlatAppearance.MouseDownBackColor = primary ? Color.FromArgb(68, 180, 137) : Color.FromArgb(60, 66, 77);
             button.Click += (s, e) => action();
             return button;
         }
         private FlowLayoutPanel Bar()
         {
-            return new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, FlowDirection = FlowDirection.LeftToRight,
-                BackColor = surface, Margin = new Padding(0) };
+            return new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = false, WrapContents = false,
+                FlowDirection = FlowDirection.LeftToRight, BackColor = surface, Margin = new Padding(0) };
+        }
+        private ContextMenuStrip DarkMenu()
+        {
+            return new ContextMenuStrip { BackColor = panel, ForeColor = ink, Font = Font,
+                Renderer = new ToolStripProfessionalRenderer(new DarkColors()) { RoundedEdges = false },
+                ShowImageMargin = false, ShowCheckMargin = false };
+        }
+        private ToolStripMenuItem MenuItem(ContextMenuStrip target, string text, Action action)
+        {
+            var item = new ToolStripMenuItem(text) { ForeColor = ink, BackColor = panel };
+            item.Click += (s, e) => action();
+            target.Items.Add(item);
+            return item;
         }
         private void BuildUi()
         {
-            var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 1, RowCount = 5 };
+            var root = new TableLayoutPanel { Dock = DockStyle.Fill, BackColor = surface, Padding = new Padding(9, 0, 9, 3),
+                ColumnCount = 1, RowCount = 5, Margin = new Padding(0) };
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 39));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 27));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
             Controls.Add(root);
-
-            var header = Bar();
-            var brand = LabelOf("KC OVERLAY", accent);
+            // Native, opaque, compact titlebar; no WebView2 or layered window.
+            var header = new TableLayoutPanel { Dock = DockStyle.Fill, BackColor = surface, ColumnCount = 4, RowCount = 1,
+                Margin = new Padding(0), Padding = new Padding(0, 3, 0, 3) };
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 118));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 64));
+            header.MouseDown += DragWindow;
+            var brand = LabelOf("KC Overlay", ink);
             brand.Font = new Font(Font.FontFamily, 13f, FontStyle.Bold);
-            header.Controls.Add(brand);
-            header.Controls.Add(LabelOf("Win7 nativo · alpha 1", muted));
-            pin.Text = "Sempre no topo"; pin.AutoSize = true; pin.Checked = true;
-            pin.Margin = new Padding(12, 6, 0, 0);
-            pin.CheckedChanged += (s, e) => TopMost = pin.Checked;
-            header.Controls.Add(pin);
+            brand.MouseDown += DragWindow;
+            var version = LabelOf("WIN7 · 2.0 ALPHA 2", muted);
+            version.Font = new Font(Font.FontFamily, 8f, FontStyle.Regular); version.MouseDown += DragWindow;
+            header.Controls.Add(brand, 0, 0);
+            header.Controls.Add(version, 1, 0);
+            menu = DarkMenu();
+            var pinItem = MenuItem(menu, "Sempre no topo: ligado", () => { isPinned = !isPinned; TopMost = isPinned; SavePreferences(); });
+            var columnsItem = MenuItem(menu, "Mostrar vitórias e derrotas", () => { showExtraCols = !showExtraCols; ApplyColumns(); SavePreferences(); });
+            menu.Items.Add(new ToolStripSeparator());
+            MenuItem(menu, "Selecionar log do Minecraft…", SelectLog);
+            MenuItem(menu, "Detectar log automaticamente", () => { selectedPath = ""; SavePreferences(); });
+            MenuItem(menu, "Copiar diagnóstico", CopyDiagnostics);
+            MenuItem(menu, "Limpar lista", () => ClearRoster("Lista limpa"));
+            menu.Opening += (s, e) => {
+                pinItem.Text = "Sempre no topo: " + (isPinned ? "ligado" : "desligado");
+                columnsItem.Text = (showExtraCols ? "Ocultar" : "Mostrar") + " vitórias e derrotas";
+            };
+            Button settings = ButtonOf("Opções  ▾", () => {}, 106, title: true);
+            settings.Click += (s, e) => menu.Show(settings, new Point(0, settings.Height));
+            settings.Margin = new Padding(0, 0, 6, 0);
+            header.Controls.Add(settings, 2, 0);
+            var win = Bar();
+            Button minimize = ButtonOf("−", () => WindowState = FormWindowState.Minimized, 30, title: true);
+            Button close = ButtonOf("×", () => Close(), 30, title: true);
+            minimize.Margin = new Padding(0); close.Margin = new Padding(0);
+            close.FlatAppearance.MouseOverBackColor = Color.FromArgb(181, 55, 65);
+            win.Controls.Add(minimize); win.Controls.Add(close); header.Controls.Add(win, 3, 0);
             root.Controls.Add(header, 0, 0);
 
-            var toolbar = Bar();
-            toolbar.Controls.Add(LabelOf("Modo", muted));
-            modes.DropDownStyle = ComboBoxStyle.DropDownList; modes.Width = 152;
-            modes.Items.AddRange(Mode.All.Cast<object>().ToArray());
-            modes.SelectedIndexChanged += (s, e) => RenderAll();
-            toolbar.Controls.Add(modes);
-            nick.Width = 126; nick.MaxLength = 16; nick.Margin = new Padding(9, 2, 4, 0);
+            var toolbar = Bar(); toolbar.Padding = new Padding(0, 3, 0, 2);
+            modeMenu = DarkMenu();
+            for (int i = 0; i < Mode.All.Length; i++)
+            {
+                int idx = i;
+                MenuItem(modeMenu, Mode.All[i].Title, () => SetMode(idx));
+            }
+            modeMenu.Opening += (s, e) => {
+                for (int i = 0; i < Mode.All.Length; i++)
+                    modeMenu.Items[i].Text = (i == modeIndex ? "✓  " : "    ") + Mode.All[i].Title;
+            };
+            modeButton = ButtonOf("BedWars · Geral  ▾", () => {}, 174);
+            modeButton.Click += (s, e) => modeMenu.Show(modeButton, new Point(0, modeButton.Height));
+            toolbar.Controls.Add(modeButton);
+            var search = new Panel { Width = 140, Height = 28, BackColor = panel, Margin = new Padding(0, 0, 5, 0), Padding = new Padding(8, 5, 8, 4) };
+            nick.BorderStyle = BorderStyle.None; nick.BackColor = panel; nick.ForeColor = ink;
+            nick.Dock = DockStyle.Top; nick.MaxLength = 16;
+            nick.HandleCreated += (s, e) => SendMessage(nick.Handle, 0x1501, IntPtr.Zero, "Nick do jogador");
             nick.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Search(); } };
-            tip.SetToolTip(nick, "Digite o nick para consultar um jogador.");
-            toolbar.Controls.Add(nick);
-            toolbar.Controls.Add(ButtonOf("Consultar nick", Search, true));
-            toolbar.Controls.Add(ButtonOf("Atualizar stats", RefreshStats));
-            toolbar.Controls.Add(ButtonOf("Limpar", () => ClearRoster("Lista limpa")));
+            tip.SetToolTip(nick, "Digite o nick do jogador e pressione Enter.");
+            search.Controls.Add(nick);
+            toolbar.Controls.Add(search);
+            toolbar.Controls.Add(ButtonOf("Consultar", Search, 84, true));
+            toolbar.Controls.Add(ButtonOf("Atualizar", RefreshStats, 83));
             root.Controls.Add(toolbar, 0, 1);
 
-            var source = Bar();
-            source.Controls.Add(ButtonOf("Selecionar log", SelectLog));
-            source.Controls.Add(ButtonOf("Auto", () => { selectedPath = ""; SavePreferences(); }));
-            source.Controls.Add(ButtonOf("Diagnóstico", CopyDiagnostics));
-            logStatus.AutoSize = false; logStatus.Size = new Size(265, 27); logStatus.TextAlign = ContentAlignment.MiddleLeft;
-            logStatus.ForeColor = muted; logStatus.AutoEllipsis = true; logStatus.Text = "Buscando log…";
-            source.Controls.Add(logStatus);
-            root.Controls.Add(source, 0, 2);
+            var info = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = surface, Margin = new Padding(0) };
+            info.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            info.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 170));
+            roomStatus.Dock = DockStyle.Fill; roomStatus.ForeColor = ink; roomStatus.Font = boldFont;
+            roomStatus.AutoEllipsis = true; roomStatus.TextAlign = ContentAlignment.MiddleLeft;
+            roomStatus.Text = "Use /block + espaço + TAB";
+            logStatus.Dock = DockStyle.Fill; logStatus.ForeColor = muted; logStatus.TextAlign = ContentAlignment.MiddleRight;
+            logStatus.AutoEllipsis = true; logStatus.Text = "Buscando log…";
+            info.Controls.Add(roomStatus, 0, 0); info.Controls.Add(logStatus, 1, 0);
+            root.Controls.Add(info, 0, 2);
 
-            grid.Dock = DockStyle.Fill; grid.Margin = new Padding(0, 7, 0, 5);
-            grid.BackgroundColor = panel; grid.BorderStyle = BorderStyle.FixedSingle; grid.GridColor = line;
+            grid.Dock = DockStyle.Fill; grid.Margin = new Padding(0, 0, 0, 0);
+            grid.BackgroundColor = surface; grid.BorderStyle = BorderStyle.None; grid.GridColor = line;
+            grid.CellBorderStyle = DataGridViewCellBorderStyle.None;
+            grid.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
             grid.AllowUserToAddRows = false; grid.AllowUserToDeleteRows = false; grid.AllowUserToResizeRows = false;
             grid.ReadOnly = true; grid.RowHeadersVisible = false; grid.MultiSelect = false; grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
-            grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None; grid.RowTemplate.Height = 25;
-            grid.EnableHeadersVisualStyles = false; grid.ColumnHeadersHeight = 29;
-            grid.ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle { BackColor = panel, ForeColor = accent, Font = new Font(Font, FontStyle.Bold), SelectionBackColor = panel };
-            grid.DefaultCellStyle = new DataGridViewCellStyle { BackColor = surface, ForeColor = ink, SelectionBackColor = Color.FromArgb(43, 71, 83), SelectionForeColor = Color.White, NullValue = "—" };
-            grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(27, 37, 50);
-            AddColumn("name", "Jogador", typeof(string), 112, true);
+            grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None; grid.RowTemplate.Height = 24;
+            grid.EnableHeadersVisualStyles = false; grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+            grid.ColumnHeadersHeight = 27;
+            grid.ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle {
+                BackColor = panel, ForeColor = muted, Font = boldFont, SelectionBackColor = panel, SelectionForeColor = muted,
+                Alignment = DataGridViewContentAlignment.MiddleCenter, Padding = new Padding(0)
+            };
+            grid.DefaultCellStyle = new DataGridViewCellStyle {
+                BackColor = surface, ForeColor = ink, SelectionBackColor = Color.FromArgb(43, 54, 54), SelectionForeColor = ink,
+                NullValue = "—", Alignment = DataGridViewContentAlignment.MiddleCenter
+            };
+            grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(28, 30, 35);
+            AddColumn("name", "Jogador", typeof(string), 150, true);
             AddColumn("level", "LVL", typeof(long), 48);
-            AddColumn("ws", "WS", typeof(long), 48);
-            AddColumn("wlr", "W/L", typeof(double), 54);
-            AddColumn("fkdr", "FKDR", typeof(double), 60);
-            AddColumn("kdr", "K/D", typeof(double), 54);
-            AddColumn("wins", "Wins", typeof(long), 58);
-            AddColumn("losses", "Losses", typeof(long), 62);
-            AddColumn("state", "Estado", typeof(string), 150, true);
+            AddColumn("ws", "WS", typeof(long), 43);
+            AddColumn("wlr", "WLR", typeof(double), 52);
+            AddColumn("fkdr", "FKDR", typeof(double), 56);
+            AddColumn("kdr", "KDR", typeof(double), 52);
+            AddColumn("wins", "Vit.", typeof(long), 53);
+            AddColumn("losses", "Der.", typeof(long), 53);
+            AddColumn("state", "Status", typeof(string), 96);
+            grid.Columns["name"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
+            grid.Columns["name"].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleLeft;
+            grid.Columns["name"].HeaderCell.Style.Padding = new Padding(7,0,0,0);
+            grid.CellPainting += PaintPlayerName;
             grid.CellDoubleClick += (s, e) => { if (e.RowIndex >= 0) ShowDetails(Convert.ToString(grid.Rows[e.RowIndex].Cells[0].Value)); };
             root.Controls.Add(grid, 0, 3);
 
-            var footer = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, RowCount = 2, Dock = DockStyle.Fill };
+            var footer = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = surface, Margin = new Padding(0) };
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            roomStatus.AutoSize = true; roomStatus.ForeColor = ink; roomStatus.Text = "Aguardando lista. Use /block + espaço + TAB.";
-            status.AutoSize = true; status.ForeColor = muted; status.Text = "Aguardando consultas…";
-            footer.Controls.Add(roomStatus, 0, 0); footer.Controls.Add(status, 0, 1);
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 111));
+            status.Dock = DockStyle.Fill; status.ForeColor = muted; status.AutoEllipsis = true; status.TextAlign = ContentAlignment.MiddleLeft;
+            status.Text = "Aguardando consultas";
+            progress.Dock = DockStyle.Fill; progress.Margin = new Padding(4, 11, 0, 10); progress.BackColor = panel;
+            progress.Paint += (s, e) => {
+                if (entries.Count == 0 || progressValue <= 0) return;
+                using (var brush = new SolidBrush(accent))
+                    e.Graphics.FillRectangle(brush, 0, 0, (int)(progress.ClientSize.Width * progressValue), progress.ClientSize.Height);
+            };
+            footer.Controls.Add(status, 0, 0); footer.Controls.Add(progress, 1, 0);
             root.Controls.Add(footer, 0, 4);
+        }
+        private void SetMode(int index)
+        {
+            modeIndex = index;
+            modeButton.Text = Mode.All[modeIndex].Title + "  ▾";
+            ApplyColumns();
+            RenderAll();
+        }
+        private void ApplyColumns()
+        {
+            grid.Columns["fkdr"].Visible = Mode.All[modeIndex].Bedwars;
+            grid.Columns["wins"].Visible = showExtraCols;
+            grid.Columns["losses"].Visible = showExtraCols;
         }
         private void AddColumn(string name, string header, Type type, int width, bool fill = false)
         {
             var col = new DataGridViewTextBoxColumn {
                 Name = name, HeaderText = header, ValueType = type, Width = width, MinimumWidth = width,
                 SortMode = DataGridViewColumnSortMode.Automatic,
-                AutoSizeMode = fill ? DataGridViewAutoSizeColumnMode.Fill : DataGridViewAutoSizeColumnMode.None,
-                FillWeight = name == "state" ? 120 : 100
+                AutoSizeMode = fill ? DataGridViewAutoSizeColumnMode.Fill : DataGridViewAutoSizeColumnMode.None
             };
             if (type == typeof(double)) col.DefaultCellStyle.Format = "0.00";
             grid.Columns.Add(col);
+        }
+        private Color ApiColor(string text, Color fallback)
+        {
+            if (String.IsNullOrEmpty(text) || text.Length != 7 || text[0] != '#') return fallback;
+            int rgb;
+            if (!Int32.TryParse(text.Substring(1), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out rgb)) return fallback;
+            Color c = Color.FromArgb((rgb >> 16)&255, (rgb >> 8)&255, rgb&255);
+            // Some Minecraft rank colors are very dark; improve contrast.
+            if (c.R * .2126 + c.G * .7152 + c.B * .0722 < 105)
+                c = Color.FromArgb((c.R + 255)/2, (c.G + 255)/2, (c.B + 255)/2);
+            return c;
+        }
+        private Color BadgeColor(string format)
+        {
+            if (String.IsNullOrEmpty(format)) return muted;
+            const string codes = "0123456789abcdef";
+            string[] colors = { "#000000", "#0000aa", "#00aa00", "#00aaaa", "#aa0000", "#aa00aa", "#ffaa00", "#aaaaaa",
+                "#555555", "#5555ff", "#55ff55", "#55ffff", "#ff5555", "#ff55ff", "#ffff55", "#ffffff" };
+            int start = format.IndexOf('§');
+            if (start < 0) start = format.IndexOf('&');
+            if (start >= 0 && start + 1 < format.Length)
+            {
+                int idx = codes.IndexOf(Char.ToLowerInvariant(format[start+1]));
+                if (idx >= 0) return ApiColor(colors[idx], muted);
+            }
+            return muted;
+        }
+        private void PaintPlayerName(object sender, DataGridViewCellPaintingEventArgs e)
+        {
+            if (e.RowIndex < 0 || e.ColumnIndex != grid.Columns["name"].Index) return;
+            string name = Convert.ToString(e.Value, CultureInfo.InvariantCulture);
+            if (String.IsNullOrEmpty(name)) return;
+            Entry entry;
+            if (!entries.TryGetValue(name, out entry)) return;
+            Profile profile = entry.Result == null ? null : entry.Result.Profile;
+            bool suspected = !entry.Pending && !entry.Running && entry.Result != null && entry.Result.ProfileUnavailable && entry.InRoster;
+            Color nameColor = suspected ? yellow : profile != null ? ApiColor(profile.RankColor, ink) : muted;
+            e.PaintBackground(e.ClipBounds, true);
+            Rectangle bounds = Rectangle.Inflate(e.CellBounds, -7, 0);
+            if (bounds.Width <= 0) { e.Handled = true; return; }
+            TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.PreserveGraphicsClipping;
+            int nameWidth = Math.Min(bounds.Width, TextRenderer.MeasureText(e.Graphics, name, boldFont, new Size(Int32.MaxValue, bounds.Height), TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width);
+            TextRenderer.DrawText(e.Graphics, name, boldFont, new Rectangle(bounds.X, bounds.Y, nameWidth, bounds.Height), nameColor, flags);
+            if (profile != null && !String.IsNullOrWhiteSpace(profile.Clan) && bounds.Width - nameWidth > 18)
+                TextRenderer.DrawText(e.Graphics, "[" + profile.Clan + "]", Font, new Rectangle(bounds.X + nameWidth + 2, bounds.Y, bounds.Width - nameWidth - 2, bounds.Height), ApiColor(profile.ClanColor, muted), flags);
+            e.Handled = true;
+        }
+        private Color StatColor(double? value, double a, double b, double c, double d)
+        {
+            if (!value.HasValue || value.Value < a) return muted;
+            if (value.Value < b) return ink;
+            if (value.Value < c) return Color.FromArgb(247, 183, 91);
+            if (value.Value < d) return Color.FromArgb(255, 108, 117);
+            return Color.FromArgb(219, 155, 255);
         }
         private void ReadPreferences()
         {
@@ -183,7 +385,9 @@ namespace KCNative
                 {
                     if (key == null) return;
                     selectedPath = key.GetValue("LogPath", "") as string ?? "";
-                    pin.Checked = Convert.ToInt32(key.GetValue("TopMost", 1), CultureInfo.InvariantCulture) != 0;
+                    isPinned = Convert.ToInt32(key.GetValue("TopMost", 1), CultureInfo.InvariantCulture) != 0;
+                    TopMost = isPinned;
+                    showExtraCols = Convert.ToInt32(key.GetValue("ExtraColumns", 0), CultureInfo.InvariantCulture) != 0;
                 }
             }
             catch { }
@@ -195,7 +399,8 @@ namespace KCNative
                 using (var key = Registry.CurrentUser.CreateSubKey(@"Software\KCOverlayNativeWin7"))
                 {
                     key.SetValue("LogPath", selectedPath);
-                    key.SetValue("TopMost", pin.Checked ? 1 : 0);
+                    key.SetValue("TopMost", isPinned ? 1 : 0);
+                    key.SetValue("ExtraColumns", showExtraCols ? 1 : 0);
                 }
             }
             catch { }
@@ -248,22 +453,21 @@ namespace KCNative
                 foreach (string k in cache.Where(x => x.Value.Expires <= now).Select(x => x.Key).ToArray()) cache.Remove(k);
                 lastPrune = now;
             }
-            if (now >= pauseUntil && activeRequests < 2 && now - lastStart >= TimeSpan.FromMilliseconds(1250))
-            {
-                Entry next = entries.Values.Where(x => x.Pending && !x.Running).OrderByDescending(x => x.Manual).FirstOrDefault();
-                if (next != null) { lastStart = now; StartFetch(next); }
-            }
+            Entry next = entries.Values.Where(x => x.Pending && !x.Running).OrderByDescending(x => x.Manual).FirstOrDefault();
+            if (next != null && budget.TryStart(now, activeRequests)) StartFetch(next);
             string source = selectedPath.Length == 0 ? "Auto" : "Manual";
-            logStatus.Text = logError.Length > 0 ? logError : currentLog.Length == 0 ? source + " · nenhum log encontrado" : source + " · " + DescribeLog(currentLog);
-            string room = completeSnapshot ? "Lista recebida do jogo" : "Lista parcial — use /block + TAB para sincronizar";
-            if (entries.Count == 0 && !completeSnapshot) room = "Aguardando jogadores — use /block + espaço + TAB";
-            roomStatus.Text = room + "   |   " + entries.Count + " jogador(es)";
+            string logText = logError.Length > 0 ? logError : currentLog.Length == 0 ? source + " · sem log" : source + " · " + DescribeLog(currentLog);
+            if (logStatus.Text != logText) logStatus.Text = logText;
+            string room = entries.Count == 0 ? "Use /block + espaço + TAB" : entries.Count + " jogadores" + (completeSnapshot ? "" : " · lista parcial");
+            if (roomStatus.Text != room) roomStatus.Text = room;
             int pending = entries.Values.Count(x => x.Pending || x.Running);
-            int waiting = pauseUntil > now ? (int)Math.Min(Int32.MaxValue, Math.Ceiling((pauseUntil - now).TotalSeconds)) : 0;
-            status.Text = waiting > 0 ? "Limite da API · pausa de " + waiting + "s · " + pending + " pendentes" :
-                pending > 0 ? pending + " consulta(s) pendente(s) · até 2 simultâneas" :
-                lastApi.Length > 0 ? "API: " + lastApi : "API aguardando consultas";
-            if (lastEvent.Length > 0) status.Text += "   |   Evento: " + lastEvent;
+            int waiting = (int)Math.Min(Int32.MaxValue, Math.Ceiling(budget.Wait(now).TotalSeconds));
+            string apiStatus = waiting > 0 && pending > 0 ? "Limite de consultas · " + waiting + "s · " + pending + " na fila" :
+                pending > 0 ? (entries.Count - pending) + "/" + entries.Count + " concluídos · " + pending + " pendentes" :
+                entries.Count > 0 ? "Consultas concluídas · " + lastEvent : "Aguardando lista do jogo";
+            if (status.Text != apiStatus) status.Text = apiStatus;
+            double fraction = entries.Count == 0 ? 0 : (double)(entries.Count - pending) / entries.Count;
+            if (Math.Abs(progressValue - fraction) > .0001) { progressValue = fraction; progress.Invalidate(); }
         }
         private void Apply(LogEvent ev)
         {
@@ -314,12 +518,13 @@ namespace KCNative
             Entry old;
             if (entries.TryGetValue(name, out old))
             {
+                if (!manual && !old.InRoster) { old.InRoster = true; Render(old); }
                 if (manual && !old.Running) { old.Manual = true; old.Pending = true; old.Result = null; cache.Remove(name); Render(old); }
                 return;
             }
             if (entries.Count >= RosterLimit) { lastEvent = "Lista limitada a " + RosterLimit; completeSnapshot = false; return; }
             int index = grid.Rows.Add();
-            var entry = new Entry { Name = name, Row = grid.Rows[index], Manual = manual, Pending = true };
+            var entry = new Entry { Name = name, Row = grid.Rows[index], Manual = manual, InRoster = !manual, Pending = true };
             CacheItem found;
             if (!manual && cache.TryGetValue(name, out found) && found.Expires > DateTime.UtcNow)
             { entry.Result = found.Result; entry.Pending = false; }
@@ -360,11 +565,7 @@ namespace KCNative
             catch (Exception) { result = new ApiResult("Falha na consulta"); }
             finally { activeRequests--; }
             if (closing) return;
-            if (result.Wait > TimeSpan.Zero)
-            {
-                DateTime until = DateTime.UtcNow.Add(result.Wait);
-                if (until > pauseUntil) pauseUntil = until;
-            }
+            budget.Observe(result, DateTime.UtcNow, activeRequests);
             lastApi = result.Status;
             if (result.RateLimited) apiLimited++;
             else if (result.Profile != null) apiOk++;
@@ -373,7 +574,7 @@ namespace KCNative
             {
                 if (cache.Count >= CacheLimit)
                     cache.Remove(cache.OrderBy(x => x.Value.Expires).First().Key);
-                cache[e.Name] = new CacheItem { Result = result, Expires = DateTime.UtcNow.AddSeconds(result.Profile == null ? 30 : 120) };
+                cache[e.Name] = new CacheItem { Result = result, Expires = DateTime.UtcNow.AddSeconds(result.Profile == null ? 30 : 240) };
             }
             Entry current;
             if (!entries.TryGetValue(e.Name, out current) || !Object.ReferenceEquals(current, e)) return;
@@ -384,13 +585,12 @@ namespace KCNative
         }
         private void RenderAll()
         {
-            if (modes.SelectedIndex < 0) return;
-            grid.Columns["fkdr"].Visible = Mode.All[modes.SelectedIndex].Bedwars;
+            ApplyColumns();
             foreach (Entry entry in entries.Values) Render(entry);
         }
         private void Render(Entry e)
         {
-            int mode = Math.Max(0, modes.SelectedIndex);
+            int mode = modeIndex;
             Stats s = e.Result != null && e.Result.Profile != null ? e.Result.Profile.Modes[mode] : null;
             var cells = e.Row.Cells;
             cells["name"].Value = e.Name;
@@ -401,18 +601,38 @@ namespace KCNative
             cells["kdr"].Value = s == null ? null : (object)Stats.Ratio(s.Kills, s.Deaths);
             cells["wins"].Value = s == null ? null : (object)s.Wins;
             cells["losses"].Value = s == null ? null : (object)s.Losses;
-            string state = e.Running ? "Consultando…" : e.Pending ? "Na fila" : e.Result == null ? "—" :
-                s != null ? (s.Any ? "OK" : "Sem dados no modo") : e.Result.Status;
+            bool suspect = e.Result != null && e.Result.ProfileUnavailable && e.InRoster;
+            string state = e.Running ? "···" : e.Pending ? "Fila" : e.Result == null ? "—" :
+                s != null ? (s.Any ? "" : "Sem dados") :
+                suspect ? "NICK?" : e.Result.ProfileUnavailable ? "Sem perfil" : e.Result.Status == "Falha de rede/TLS" ? "Rede/TLS" : e.Result.Status;
             cells["state"].Value = state;
-            cells["state"].Style.ForeColor = state == "OK" ? accent : muted;
+            cells["state"].ToolTipText = suspect ? "Possível /nick: nome consta na lista do jogo, mas o perfil público não foi encontrado. Não é confirmação." :
+                e.Result == null ? "" : e.Result.Status;
+            cells["state"].Style.ForeColor = suspect ? yellow : muted;
+            cells["level"].Style.ForeColor = s == null ? muted : BadgeColor(s.LevelFormat);
+            cells["ws"].Style.ForeColor = StatColor(s == null ? null : (double?)s.Winstreak, 5, 10, 20, 50);
+            cells["wlr"].Style.ForeColor = StatColor(s == null ? null : Stats.Ratio(s.Wins, s.Losses), 1, 2, 3, 5);
+            cells["fkdr"].Style.ForeColor = StatColor(s == null ? null : Stats.Ratio(s.FinalKills, s.FinalDeaths), 2, 5, 10, 15);
+            cells["kdr"].Style.ForeColor = StatColor(s == null ? null : Stats.Ratio(s.Kills, s.Deaths), 1, 1.5, 2, 3);
+            cells["wins"].Style.ForeColor = StatColor(s == null ? null : (double?)s.Wins, 1000, 2000, 5000, 10000);
+            cells["losses"].Style.ForeColor = muted;
+            if (e.Row.Index >= 0) grid.InvalidateRow(e.Row.Index);
         }
         private void ShowDetails(string name)
         {
             Entry e;
-            if (!entries.TryGetValue(name, out e) || e.Result == null || e.Result.Profile == null) return;
-            Stats s = e.Result.Profile.Modes[Math.Max(0, modes.SelectedIndex)];
-            MessageBox.Show(this, "Modo: " + modes.Text + "\nClã: " + (e.Result.Profile.Clan.Length == 0 ? "—" : e.Result.Profile.Clan) +
-                "\nKills: " + Display(s.Kills) + "\nDeaths: " + Display(s.Deaths) +
+            if (!entries.TryGetValue(name, out e) || e.Result == null) return;
+            if (e.Result.Profile == null)
+            {
+                string explanation = e.Result.ProfileUnavailable && e.InRoster
+                    ? "Possível /nick. O nome aparece na lista do jogo, mas o perfil público está indisponível. Isso pode ocorrer por outros motivos."
+                    : e.Result.Status;
+                MessageBox.Show(this, explanation, name, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            Stats s = e.Result.Profile.Modes[modeIndex];
+            MessageBox.Show(this, "Modo: " + Mode.All[modeIndex].Title + "\nClã: " + (e.Result.Profile.Clan.Length == 0 ? "—" : e.Result.Profile.Clan) +
+                "\nVitórias: " + Display(s.Wins) + "\nDerrotas: " + Display(s.Losses) + "\nKills: " + Display(s.Kills) + "\nDeaths: " + Display(s.Deaths) +
                 "\nFinal kills: " + Display(s.FinalKills) + "\nFinal deaths: " + Display(s.FinalDeaths),
                 name, MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
@@ -431,12 +651,12 @@ namespace KCNative
         }
         private void CopyDiagnostics()
         {
-            string report = "KC Overlay Native Win7 2.0 alpha 1\r\nWindows: " + Environment.OSVersion.VersionString +
+            string report = "KC Overlay Native Win7 2.0 alpha 2\r\nWindows: " + Environment.OSVersion.VersionString +
                 "\r\nCLR: " + Environment.Version + "\r\nLog: " + (currentLog.Length == 0 ? "não detectado" : DescribeLog(currentLog)) +
                 "\r\nSeleção: " + (selectedPath.Length == 0 ? "automática" : "manual") + "\r\nErro de log: " + logError +
                 "\r\nListas: " + snapshots + " | Entradas: " + joins + " | Saídas: " + leaves + " | Trocas: " + resets +
                 "\r\nAPI OK: " + apiOk + " | Outros resultados: " + apiErrors + " | Limites: " + apiLimited +
-                "\r\nÚltimo evento: " + lastEvent + "\r\nÚltima API: " + lastApi + "\r\nJogadores: " + entries.Count;
+                "\r\nSaldo API observado: " + (budget.ServerRemaining(DateTime.UtcNow)?.ToString() ?? "não informado") + "\r\nÚltimo evento: " + lastEvent + "\r\nÚltima API: " + lastApi + "\r\nJogadores: " + entries.Count;
             try { Clipboard.SetText(report); MessageBox.Show(this, "Diagnóstico copiado. Não inclui nicks nem conteúdo do chat.", "Diagnóstico"); }
             catch { MessageBox.Show(this, report, "Diagnóstico"); }
         }

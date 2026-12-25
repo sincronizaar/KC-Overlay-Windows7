@@ -1,4 +1,4 @@
-// KC Overlay Native Win7, experimental rewrite by sincronizar, 2026-12-25.
+// KC Overlay Native Win7, experimental rewrite by sincronizar, 2026-12-25. Alpha 2: request budget and profile metadata.
 // API fields and log formats adapted from KC Overlay by jafkc2 (GPL-3.0).
 // Distributed under GNU GPL-3.0. See LICENSE and NOTICE.md.
 using System;
@@ -209,13 +209,14 @@ namespace KCNative
     internal sealed class Stats
     {
         public long? Level, Winstreak, Wins, Losses, Kills, Deaths, FinalKills, FinalDeaths;
+        public string LevelFormat = "";
         public static double? Ratio(long? a, long? b)
         { return a.HasValue && b.HasValue && b.Value > 0 ? (double?)Math.Round((double)a.Value / b.Value, 2) : null; }
         public bool Any { get { return Level.HasValue || Winstreak.HasValue || Wins.HasValue || Losses.HasValue || Kills.HasValue || Deaths.HasValue || FinalKills.HasValue || FinalDeaths.HasValue; } }
     }
     internal sealed class Profile
     {
-        public string Clan = "";
+        public string Clan = "", RankColor = "", ClanColor = "";
         public Stats[] Modes = new Stats[Mode.All.Length];
     }
     internal sealed class ApiResult
@@ -225,6 +226,8 @@ namespace KCNative
         public TimeSpan Wait;
         public bool RateLimited;
         public bool Cacheable;
+        public bool ProfileUnavailable;
+        public int? Remaining;
         public ApiResult(string status) { Status = status; }
     }
     internal static class ApiJson
@@ -247,18 +250,22 @@ namespace KCNative
             object root = serializer.DeserializeObject(json);
             object success = Get(root, "success");
             if (!(success is bool)) return new ApiResult("Resposta inválida");
-            if (!(bool)success) return new ApiResult("Perfil indisponível") { Cacheable = true };
+            if (!(bool)success) return new ApiResult("Perfil indisponível") { Cacheable = true, ProfileUnavailable = true };
             object response = Get(root, "response");
             if (!(response is Dictionary<string, object>)) return new ApiResult("Resposta inválida");
             object allStats = Get(response, "stats");
-            var profile = new Profile { Clan = Get(Get(response, "clan"), "tag") as string ?? "" };
+            var profile = new Profile {
+                Clan = Get(Get(response, "clan"), "tag") as string ?? "",
+                ClanColor = Get(Get(response, "clan"), "tag_color") as string ?? "",
+                RankColor = Get(Get(response, "rank_tag"), "color") as string ?? ""
+            };
             for (int i = 0; i < Mode.All.Length; i++)
             {
                 Mode mode = Mode.All[i];
                 object s = Get(allStats, mode.Group);
                 string p = mode.Prefix;
                 profile.Modes[i] = new Stats {
-                    Level = Number(s, mode.LevelKey), Winstreak = Number(s, p + "winstreak"),
+                    Level = Number(s, mode.LevelKey), LevelFormat = Get(Get(s, mode.LevelKey + "_badge"), "format") as string ?? "", Winstreak = Number(s, p + "winstreak"),
                     Wins = Number(s, p + "wins"), Losses = Number(s, p + "losses"),
                     Kills = Number(s, p + "kills"), Deaths = Number(s, p + "deaths"),
                     FinalKills = mode.Bedwars ? Number(s, p + "final_kills") : null,
@@ -268,12 +275,64 @@ namespace KCNative
             return new ApiResult("OK") { Profile = profile, Cacheable = true };
         }
     }
+    // One global rate budget; no account/IP rotation or bypass.
+    // Faster initial burst, same conservative rolling limit as alpha.1.
+    internal sealed class RequestBudget
+    {
+        public const int Parallelism = 4;
+        public const int MaxPerMinute = 48;
+        private readonly Queue<DateTime> starts = new Queue<DateTime>();
+        private DateTime lastStart = DateTime.MinValue, pause = DateTime.MinValue, headerUntil = DateTime.MinValue;
+        private int? headerRemaining;
+        private void Expire(DateTime now)
+        {
+            while (starts.Count > 0 && now - starts.Peek() >= TimeSpan.FromSeconds(60)) starts.Dequeue();
+            if (now >= headerUntil) headerRemaining = null;
+        }
+        public TimeSpan Wait(DateTime now)
+        {
+            Expire(now);
+            DateTime until = pause;
+            if (starts.Count >= MaxPerMinute && starts.Peek().AddSeconds(60) > until)
+                until = starts.Peek().AddSeconds(60);
+            if (headerRemaining.HasValue && headerRemaining.Value <= 0 && headerUntil > until)
+                until = headerUntil;
+            return until > now ? until - now : TimeSpan.Zero;
+        }
+        public bool TryStart(DateTime now, int inFlight)
+        {
+            if (inFlight >= Parallelism || Wait(now) > TimeSpan.Zero || now - lastStart < TimeSpan.FromMilliseconds(250))
+                return false;
+            starts.Enqueue(now);
+            lastStart = now;
+            if (headerRemaining.HasValue) headerRemaining = Math.Max(0, headerRemaining.Value - 1);
+            return true;
+        }
+        public void Observe(ApiResult result, DateTime now, int remainingInFlight)
+        {
+            Expire(now);
+            if (result.Wait > TimeSpan.Zero)
+            {
+                // Protect against invalid or overflowed server times.
+                DateTime until = result.Wait >= DateTime.MaxValue - now ? DateTime.MaxValue : now.Add(result.Wait);
+                if (until > pause) pause = until;
+            }
+            if (result.Remaining.HasValue)
+            {
+                int available = Math.Max(0, result.Remaining.Value - Math.Max(0, remainingInFlight));
+                if (!headerRemaining.HasValue) { headerRemaining = available; headerUntil = now.AddSeconds(60); }
+                else headerRemaining = Math.Min(headerRemaining.Value, available);
+            }
+        }
+        public int? ServerRemaining(DateTime now) { Expire(now); return headerRemaining; }
+    }
     internal sealed class MushApi : IDisposable
     {
         private readonly HttpClient client;
         public MushApi()
         {
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            ServicePointManager.DefaultConnectionLimit = RequestBudget.Parallelism;
             client = new HttpClient(new HttpClientHandler { AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate });
             client.Timeout = TimeSpan.FromSeconds(12);
             client.MaxResponseContentBufferSize = 2097152;
@@ -293,17 +352,26 @@ namespace KCNative
             {
                 using (var response = await client.GetAsync("https://mush.com.br/api/player/" + Uri.EscapeDataString(name), token).ConfigureAwait(false))
                 {
+                    ApiResult result;
                     if ((int)response.StatusCode == 429)
-                        return new ApiResult("Limite da API") { RateLimited = true, Wait = WaitTime(response) };
-                    if (response.StatusCode == HttpStatusCode.NotFound)
-                        return new ApiResult("Perfil não encontrado") { Cacheable = true };
-                    if (!response.IsSuccessStatusCode)
-                        return new ApiResult("HTTP " + (int)response.StatusCode);
-                    ApiResult result = ApiJson.Parse(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+                        result = new ApiResult("Limite da API") { RateLimited = true, Wait = WaitTime(response) };
+                    else if (response.StatusCode == HttpStatusCode.NotFound)
+                        result = new ApiResult("Perfil não encontrado") { Cacheable = true, ProfileUnavailable = true };
+                    else if (!response.IsSuccessStatusCode)
+                        result = new ApiResult("HTTP " + (int)response.StatusCode);
+                    else
+                    {
+                        try { result = ApiJson.Parse(await response.Content.ReadAsStringAsync().ConfigureAwait(false)); }
+                        catch (Exception) { result = new ApiResult("Resposta inválida"); }
+                    }
                     IEnumerable<string> remaining;
                     int count;
-                    if (response.Headers.TryGetValues("x-ratelimit-remaining", out remaining) && Int32.TryParse(remaining.FirstOrDefault(), out count) && count <= 0)
-                        result.Wait = WaitTime(response);
+                    if (response.Headers.TryGetValues("x-ratelimit-remaining", out remaining) && Int32.TryParse(remaining.FirstOrDefault(), out count) && count >= 0)
+                    {
+                        result.Remaining = count;
+                        if (count == 0 && result.Wait == TimeSpan.Zero) result.Wait = WaitTime(response);
+                    }
+                    if (response.Headers.RetryAfter != null && result.Wait == TimeSpan.Zero) result.Wait = WaitTime(response);
                     return result;
                 }
             }
