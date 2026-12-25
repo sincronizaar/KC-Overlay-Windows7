@@ -1,0 +1,46 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capability for the main window",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-close",
+    "core:window:allow-minimize",
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-unminimize",
+    "core:window:allow-set-ignore-cursor-events",
+    "core:window:allow-set-position",
+    "core:window:allow-set-size",
+    "opener:default",
+    "global-shortcut:allow-is-registered",
+    "global-shortcut:allow-register",
+    "global-shortcut:allow-unregister",
+    "global-shortcut:allow-unregister-all",
+    "dialog:allow-open",
+    "dialog:default",
+    "core:webview:allow-set-webview-zoom",
+    "core:webview:allow-set-webview-size",
+    "clipboard-manager:allow-write-text",
+    {
+      "identifier": "opener:allow-open-path",
+      "allow": [
+        {
+          "path": "https://github.com/jafkc2/KC-Overlay"
+        },
+        {
+          "path": "https://discord.gg/SKwZSpPCN5"
+        },
+        {
+          "path": "https://www.microsoft.com/link"
+        },
+        {
+          "path": "https://github.com/jafkc2/KC-Overlay/blob/master/src-tauri/src/login.rs"
+        }
+      ]
+    }
+  ]
+}
