@@ -1,0 +1,49 @@
+name: Build KC Overlay Native Win7
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [v2.0-dev]
+    paths:
+      - 'native-win7/**'
+      - '.github/workflows/build-win7-native.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build regression tests
+        run: msbuild native-win7/tests/Tests.csproj /p:Configuration=Release /p:Platform=x64 /m
+
+      - name: Run regression tests
+        shell: pwsh
+        run: |
+          & .\native-win7\tests\bin\Release\NativeWin7.Tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build native executable
+        run: msbuild native-win7/NativeWin7.csproj /p:Configuration=Release /p:Platform=x64 /m
+
+      - name: Prepare portable files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path portable | Out-Null
+          Copy-Item native-win7/bin/Release/KC-Overlay-Windows7-Native.exe portable/
+          $config = "native-win7/bin/Release/KC-Overlay-Windows7-Native.exe.config"
+          if (Test-Path $config) { Copy-Item $config portable/ }
+          Copy-Item native-win7/LICENSE,native-win7/NOTICE.md,native-win7/README.md portable/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KC-Overlay-Native-Win7-2.0-alpha.1
+          path: portable/
+          if-no-files-found: error
