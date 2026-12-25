@@ -41,3 +41,5 @@ tauri-plugin-global-shortcut = "2.3.1"
 [target.'cfg(target_os = "macos")'.dependencies]
 deranged = "=0.4.0"
 
+[features]
+custom-protocol = ["tauri/custom-protocol"]
