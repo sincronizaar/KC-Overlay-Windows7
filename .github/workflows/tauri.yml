@@ -1,0 +1,44 @@
+
+name: Build KC Overlay for Windows 7
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Download source
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust Nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rust-src
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Build Windows 7 executable
+        working-directory: src-tauri
+        run: cargo +nightly build --release --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort
+        env:
+          RUSTC_BOOTSTRAP: "1"
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: KC-Overlay-Windows7-Experimental
+          path: src-tauri/target/x86_64-win7-windows-msvc/release/KC-Overlay.exe
